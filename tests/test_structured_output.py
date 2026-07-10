@@ -16,11 +16,14 @@ from hermes_dynamic_workflows.core.types import (
 from hermes_dynamic_workflows.child.structured_output import (
     STRUCTURED_OUTPUT_SUCCESS,
     STRUCTURED_OUTPUT_TOOL_SCHEMA,
+    build_text_fallback_instruction,
     build_tool_schema_instruction,
+    child_claims_structured_output_unavailable,
     clear_expectation,
     peek_result,
     register_expectation,
     specialize_structured_output_tool,
+    structured_output_from_text,
     structured_output_handler,
     structured_output_tool_scope,
 )
@@ -135,6 +138,15 @@ class DynamicToolSchemaTests(unittest.TestCase):
             ),
         )
 
+    def test_text_fallback_instruction_requests_json_without_repeating_tool_call(self):
+        message = build_text_fallback_instruction(_SCHEMA, "root: missing ok")
+
+        self.assertIn("return ONLY one JSON value", message)
+        self.assertIn('"required":["ok"]', message)
+        self.assertIn("root: missing ok", message)
+        self.assertNotIn("MUST call", message)
+        self.assertNotIn("Call this tool", message)
+
     def test_specializes_child_local_tool_schema_without_mutating_original(self):
         original = [
             {
@@ -211,6 +223,35 @@ class DynamicToolSchemaTests(unittest.TestCase):
 
         self.assertEqual(registry.register_calls, 1)
         self.assertEqual(registry.deregister_calls, 1)
+
+    def test_text_fallback_accepts_valid_json_matching_schema(self):
+        ok, value, error = structured_output_from_text(
+            'Final answer:\n```json\n{"ok": true}\n```',
+            _SCHEMA,
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(value, {"ok": True})
+        self.assertEqual(error, "")
+
+    def test_text_fallback_rejects_json_that_does_not_match_schema(self):
+        ok, value, error = structured_output_from_text('{"nope": true}', _SCHEMA)
+
+        self.assertFalse(ok)
+        self.assertIsNone(value)
+        self.assertIn("must have required property 'ok'", error)
+
+    def test_detects_child_text_claiming_structured_output_tool_is_unavailable(self):
+        self.assertTrue(
+            child_claims_structured_output_unavailable(
+                "ERROR: structured_output tool is not available in this runtime/tool namespace"
+            )
+        )
+        self.assertFalse(
+            child_claims_structured_output_unavailable(
+                "I used structured_output to return the final answer."
+            )
+        )
 
 
 class ToolChannelTests(unittest.TestCase):

@@ -25,11 +25,15 @@ from .structured_output import (
     STRUCTURED_OUTPUT_CONTINUE_MESSAGE,
     STRUCTURED_OUTPUT_TOOL_NAME,
     STRUCTURED_OUTPUT_TOOLSET,
+    build_text_fallback_instruction,
     build_tool_schema_instruction,
+    child_claims_structured_output_unavailable,
     clear_expectation,
     peek_result,
     register_expectation,
     specialize_structured_output_tool,
+    structured_output_from_text,
+    structured_output_handler,
     structured_output_tool_scope,
 )
 from ..core.types import ChildAgentRequest, ChildAgentResult, ChildAgentRunner
@@ -455,6 +459,8 @@ class HermesChildAgentRunner(ChildAgentRunner):
                 message = build_child_task_message(request, workspace=lease.cwd)
                 history = None
                 stop_attempts = 0
+                text_fallback_mode = False
+                last_text_error = ""
                 while True:
                     result = child.run_conversation(
                         user_message=message,
@@ -468,11 +474,38 @@ class HermesChildAgentRunner(ChildAgentRunner):
                     if captured:
                         return result
 
+                    final_text = ""
+                    if isinstance(result, dict):
+                        final_text = str(result.get("final_response") or "")
+                    if request.schema is not None:
+                        parsed, value, last_text_error = structured_output_from_text(final_text, request.schema)
+                        if parsed:
+                            structured_output_handler(value, task_id=lease.task_id)
+                            if text_fallback_mode:
+                                logger.info(
+                                    "workflow child %s completed structured output through schema-validated JSON fallback",
+                                    lease.task_id,
+                                )
+                            return result
+
+                    unavailable = child_claims_structured_output_unavailable(final_text)
+                    if unavailable and not text_fallback_mode:
+                        text_fallback_mode = True
+                        logger.warning(
+                            "workflow child %s reported structured_output unavailable; switching to schema-validated JSON fallback",
+                            lease.task_id,
+                        )
+
                     stop_attempts += 1
                     if (
                         tool_attempts >= MAX_STRUCTURED_OUTPUT_RETRIES
                         or stop_attempts >= MAX_STRUCTURED_OUTPUT_RETRIES
                     ):
+                        if text_fallback_mode:
+                            raise ChildAgentError(
+                                "structured_output tool was unavailable and the schema-validated JSON "
+                                f"fallback failed after {MAX_STRUCTURED_OUTPUT_RETRIES} attempts"
+                            )
                         raise ChildAgentError(
                             "Failed to provide valid structured output after "
                             f"{MAX_STRUCTURED_OUTPUT_RETRIES} attempts"
@@ -481,7 +514,10 @@ class HermesChildAgentRunner(ChildAgentRunner):
                     previous_messages = result.get("messages") if isinstance(result, dict) else None
                     if isinstance(previous_messages, list):
                         history = previous_messages
-                    message = STRUCTURED_OUTPUT_CONTINUE_MESSAGE
+                    if text_fallback_mode and request.schema is not None:
+                        message = build_text_fallback_instruction(request.schema, last_text_error)
+                    else:
+                        message = STRUCTURED_OUTPUT_CONTINUE_MESSAGE
             finally:
                 if approval_token is not None and reset_current_session_key is not None:
                     try:

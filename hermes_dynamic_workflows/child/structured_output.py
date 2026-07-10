@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+import json
+import re
 import threading
 from typing import Any, Callable, Iterable, Iterator
 
@@ -37,6 +39,17 @@ def build_tool_schema_instruction() -> str:
         f"\n\nUse the {STRUCTURED_OUTPUT_TOOL_NAME} tool to return your final response "
         "in the requested structured format. You MUST call this tool exactly once "
         "at the end of your response to provide the structured output."
+    )
+
+
+def build_text_fallback_instruction(schema: dict[str, Any], error: str = "") -> str:
+    """Ask a tool-less child for schema-valid JSON without repeating the tool demand."""
+    detail = f" The previous JSON was invalid: {error}." if error else ""
+    return (
+        "The structured_output tool channel is unavailable in this child runtime. "
+        "Use the provider-independent fallback now: return ONLY one JSON value that "
+        "matches the following JSON Schema, with no markdown fences or explanation."
+        f"{detail}\nJSON Schema:\n{json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}"
     )
 
 
@@ -199,6 +212,59 @@ def clear_expectation(task_id: str) -> None:
     _BROKER.clear(task_id)
 
 
+def child_claims_structured_output_unavailable(text: Any) -> bool:
+    """Return True when a child text response says the required tool is absent.
+
+    This is not a schema-validation failure. It means the child believes it was
+    not given the tool channel at all, so retrying with the same
+    ``STRUCTURED_OUTPUT_CONTINUE_MESSAGE`` only burns turns and tokens. Surface it
+    as a hard runner diagnostic instead.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if STRUCTURED_OUTPUT_TOOL_NAME not in normalized:
+        return False
+    unavailable_markers = (
+        "not available",
+        "is unavailable",
+        "not present",
+        "does not exist",
+        "doesn't exist",
+        "not in the available tool",
+        "not exposed",
+        "cannot call",
+        "can't call",
+        "no tool named",
+        "tool namespace",
+    )
+    return any(marker in normalized for marker in unavailable_markers)
+
+
+def structured_output_from_text(
+    text: Any,
+    schema: dict[str, Any],
+) -> tuple[bool, Any, str]:
+    """Best-effort fallback for providers that return JSON text, not a tool call.
+
+    The tool call remains the primary contract. This fallback only accepts output
+    that is already valid JSON and passes the exact requested schema, which
+    preserves workflow semantics while avoiding failure when a provider/tool-call
+    adapter drops the internal ``structured_output`` tool channel.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False, None, "no text response to parse"
+    errors: list[str] = []
+    for value in _iter_json_values(text):
+        validation_errors = _validation_errors(value, schema)
+        if not validation_errors:
+            return True, value, ""
+        errors.append(", ".join(validation_errors))
+    if errors:
+        return False, None, errors[0]
+    return False, None, "response did not contain a JSON value"
+
+
 def structured_output_handler(args: Any, *, task_id: str | None = None, **_: Any) -> str:
     """Validate and capture a workflow child's final structured value."""
     ok, error = _BROKER.submit(str(task_id or ""), args)
@@ -241,6 +307,39 @@ def _validation_errors(value: Any, schema: dict[str, Any]) -> list[str]:
             message = message[len(prefix) :]
         return [_format_fallback_error(message)]
     return []
+
+
+def _iter_json_values(text: str) -> Iterator[Any]:
+    seen: set[str] = set()
+
+    def _try(raw: str) -> Iterator[Any]:
+        candidate = raw.strip()
+        if not candidate or candidate in seen:
+            return
+        seen.add(candidate)
+        try:
+            yield json.loads(candidate)
+        except Exception:
+            return
+
+    yield from _try(text)
+
+    for match in re.finditer(r"```(?:json|JSON)?\s*(.*?)```", text, flags=re.DOTALL):
+        yield from _try(match.group(1))
+
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char not in "[{":
+            continue
+        try:
+            value, end = decoder.raw_decode(text[index:])
+        except Exception:
+            continue
+        raw = text[index : index + end]
+        if raw in seen:
+            continue
+        seen.add(raw)
+        yield value
 
 
 def _format_validation_error(error: Any) -> str:

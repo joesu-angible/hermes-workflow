@@ -36,9 +36,17 @@ from hermes_dynamic_workflows.child.structured_output import (
     MAX_STRUCTURED_OUTPUT_RETRIES,
     STRUCTURED_OUTPUT_CONTINUE_MESSAGE,
     clear_expectation,
+    peek_result,
     register_expectation,
     structured_output_handler,
 )
+
+_STRUCTURED_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+}
 
 
 def _tool_definition(name: str) -> dict:
@@ -543,6 +551,132 @@ class ChildFailureDetectionTests(unittest.TestCase):
 
     def test_non_dict_result_is_not_a_failure(self):
         self.assertIsNone(_child_failure_message("nope", ""))
+
+    def test_structured_child_accepts_schema_valid_json_text_fallback(self):
+        class JsonTextChild:
+            model = "fake"
+
+            def run_conversation(self, **_kwargs):
+                return {
+                    "final_response": '{"ok": true}',
+                    "messages": [{"role": "assistant", "content": '{"ok": true}'}],
+                    "completed": True,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lease = WorkspaceLease(task_id="workflow-json-text", cwd=tmp)
+            request = ChildAgentRequest(
+                id=1,
+                prompt="return json",
+                label="json",
+                phase=None,
+                toolsets=[],
+                schema=_STRUCTURED_SCHEMA,
+                structured_tool=True,
+            )
+            register_expectation(lease.task_id, _STRUCTURED_SCHEMA)
+            try:
+                result = HermesChildAgentRunner(PluginConfig())._run_child_with_timeout(
+                    JsonTextChild(), request, lease, None, ["workflow_structured"]
+                )
+                captured, value, attempts = peek_result(lease.task_id)
+            finally:
+                clear_expectation(lease.task_id)
+
+        self.assertEqual(result.content, '{"ok": true}')
+        self.assertTrue(captured)
+        self.assertEqual(value, {"ok": True})
+        self.assertEqual(attempts, 1)
+
+    def test_structured_child_switches_to_json_fallback_when_tool_is_unavailable(self):
+        class MissingToolThenJsonChild:
+            model = "fake"
+
+            def __init__(self):
+                self.messages: list[str] = []
+
+            def run_conversation(self, **kwargs):
+                self.messages.append(kwargs["user_message"])
+                if len(self.messages) == 1:
+                    return {
+                        "final_response": "ERROR: structured_output tool is not available in this runtime/tool namespace",
+                        "messages": [{"role": "assistant", "content": "structured_output tool is not available"}],
+                        "completed": True,
+                    }
+                return {
+                    "final_response": '{"ok": true}',
+                    "messages": [{"role": "assistant", "content": '{"ok": true}'}],
+                    "completed": True,
+                }
+
+        child = MissingToolThenJsonChild()
+        with tempfile.TemporaryDirectory() as tmp:
+            lease = WorkspaceLease(task_id="workflow-missing-tool", cwd=tmp)
+            request = ChildAgentRequest(
+                id=1,
+                prompt="return json",
+                label="json",
+                phase=None,
+                toolsets=[],
+                schema=_STRUCTURED_SCHEMA,
+                structured_tool=True,
+            )
+            register_expectation(lease.task_id, _STRUCTURED_SCHEMA)
+            try:
+                result = HermesChildAgentRunner(PluginConfig())._run_child_with_timeout(
+                    child, request, lease, None, ["workflow_structured"]
+                )
+                captured, value, attempts = peek_result(lease.task_id)
+            finally:
+                clear_expectation(lease.task_id)
+
+        self.assertEqual(result.content, '{"ok": true}')
+        self.assertTrue(captured)
+        self.assertEqual(value, {"ok": True})
+        self.assertEqual(attempts, 1)
+        self.assertEqual(len(child.messages), 2)
+        self.assertIn("return ONLY one JSON value", child.messages[1])
+        self.assertIn('"required":["ok"]', child.messages[1])
+        self.assertNotIn("MUST call", child.messages[1])
+
+    def test_structured_child_bounds_json_fallback_when_tool_stays_unavailable(self):
+        class AlwaysMissingToolChild:
+            model = "fake"
+
+            def __init__(self):
+                self.calls = 0
+
+            def run_conversation(self, **_kwargs):
+                self.calls += 1
+                return {
+                    "final_response": "structured_output tool is not available",
+                    "messages": [{"role": "assistant", "content": "structured_output tool is not available"}],
+                    "completed": True,
+                }
+
+        child = AlwaysMissingToolChild()
+        with tempfile.TemporaryDirectory() as tmp:
+            lease = WorkspaceLease(task_id="workflow-missing-tool-exhausted", cwd=tmp)
+            request = ChildAgentRequest(
+                id=1,
+                prompt="return json",
+                label="json",
+                phase=None,
+                toolsets=[],
+                schema=_STRUCTURED_SCHEMA,
+                structured_tool=True,
+            )
+            register_expectation(lease.task_id, _STRUCTURED_SCHEMA)
+            try:
+                with self.assertRaises(ChildAgentError) as ctx:
+                    HermesChildAgentRunner(PluginConfig())._run_child_with_timeout(
+                        child, request, lease, None, ["workflow_structured"]
+                    )
+            finally:
+                clear_expectation(lease.task_id)
+
+        self.assertEqual(child.calls, MAX_STRUCTURED_OUTPUT_RETRIES)
+        self.assertIn("schema-validated JSON fallback failed", str(ctx.exception))
 
 
 class ToolCallCountTests(unittest.TestCase):
